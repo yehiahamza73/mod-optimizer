@@ -10,6 +10,7 @@ public final class ApplyChanges {
     }
 
     public static void main(String[] args) throws InterruptedException {
+        System.out.println("Waiting for the game to close...");
         ProcessHandle.of(Long.parseLong(args[0])).ifPresent(game -> game.onExit().join());
         for (int i = 1; i + 1 < args.length; i += 2) {
             move(Path.of(args[i]), Path.of(args[i + 1]));

@@ -10,5 +10,5 @@ import java.util.Set;
  * @param depends  required ids of the jar and its nested mods
  */
 public record ModJar(String id, String name, String version, Path path, boolean activeOnDisk,
-                     Set<String> provides, Set<String> depends) {
+                     Set<String> provides, Set<String> depends, boolean dataOnly) {
 }

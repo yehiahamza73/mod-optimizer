@@ -21,20 +21,19 @@ public final class ModCommand {
     }
 
     public static void register(CommandDispatcher<FabricClientCommandSource> dispatcher,
-                                ModRepository repository, RuntimeHooks hooks) {
+                                ModRepository repository, RuntimeHooks hooks, PendingChanges pending) {
         dispatcher.register(literal("mod")
                 .executes(context -> list(context.getSource(), repository))
                 .then(argument("mod_id", StringArgumentType.word())
-                        .suggests((context, builder) -> SharedSuggestionProvider.suggest(
-                                repository.scan().keySet().stream().filter(ModRepository::isVisible), builder))
+                        .suggests((context, builder) -> SharedSuggestionProvider.suggest(repository.ids(), builder))
                         // "attended" stops server-sent click events from toggling mods silently.
                         .then(literal("on")
                                 .requires(FabricClientCommandSource::attended)
-                                .executes(context -> toggle(context.getSource(), repository, hooks,
+                                .executes(context -> toggle(context.getSource(), repository, hooks, pending,
                                         StringArgumentType.getString(context, "mod_id"), true)))
                         .then(literal("off")
                                 .requires(FabricClientCommandSource::attended)
-                                .executes(context -> toggle(context.getSource(), repository, hooks,
+                                .executes(context -> toggle(context.getSource(), repository, hooks, pending,
                                         StringArgumentType.getString(context, "mod_id"), false)))));
     }
 
@@ -42,16 +41,23 @@ public final class ModCommand {
         List<ModJar> mods = repository.scan().values().stream()
                 .filter(m -> ModRepository.isVisible(m.id()))
                 .toList();
-        source.sendFeedback(prefix().append(Component.literal("Installed mods (" + mods.size() + ")")
+        source.sendFeedback(prefix().append(Component.literal("v5 - Installed mods (" + mods.size() + ")")
                 .withStyle(ChatFormatting.YELLOW)));
         for (ModJar mod : mods) {
-            boolean enabled = repository.isEnabled(mod);
+            boolean live = FallingTreeSwitch.handles(mod.id());
+            boolean enabled = live ? FallingTreeSwitch.isEnabled() : repository.isEnabled(mod);
             MutableComponent line = Component.literal(" • ").withStyle(ChatFormatting.DARK_GRAY)
                     .append(Component.literal(mod.id()).withStyle(ChatFormatting.WHITE))
                     .append(Component.literal(" " + mod.version() + " ").withStyle(ChatFormatting.GRAY))
                     .append(state(enabled));
-            if (enabled != FabricLoader.getInstance().isModLoaded(mod.id())) {
-                line.append(Component.literal(" (restart required)").withStyle(ChatFormatting.GOLD));
+            boolean dataLive = mod.dataOnly() && FabricLoader.getInstance().isModLoaded(mod.id());
+            if (live || dataLive) {
+                line.append(Component.literal(" (instant)").withStyle(ChatFormatting.AQUA));
+            } else {
+                // "pending" means the change is saved and waits for the next game start.
+                boolean waiting = enabled != FabricLoader.getInstance().isModLoaded(mod.id());
+                line.append(Component.literal(waiting ? " (restart required - pending)" : " (restart required)")
+                        .withStyle(waiting ? ChatFormatting.GOLD : ChatFormatting.DARK_GRAY));
             }
             source.sendFeedback(line);
         }
@@ -59,11 +65,16 @@ public final class ModCommand {
     }
 
     private static int toggle(FabricClientCommandSource source, ModRepository repository,
-                              RuntimeHooks hooks, String id, boolean enable) {
+                              RuntimeHooks hooks,
+                              PendingChanges pending, String id, boolean enable) {
         Map<String, ModJar> mods = repository.scan();
         ModJar mod = mods.get(id);
         if (mod == null || !ModRepository.isVisible(id)) {
             return fail(source, "Unknown or protected mod: " + id);
+        }
+        if (FallingTreeSwitch.handles(id)) return toggleLive(source, repository, pending, id, enable);
+        if (mod.dataOnly() && FabricLoader.getInstance().isModLoaded(id)) {
+            return toggleData(source, repository, pending, id, enable);
         }
         List<String> blockers = enable
                 ? repository.missingDependencies(mod, mods)
@@ -78,6 +89,9 @@ public final class ModCommand {
             ModManagerClient.LOGGER.error("Cannot save state", e);
             return fail(source, "Could not save the config, nothing changed.");
         }
+        if (!pending.refresh()) {
+            return fail(source, "Saved, but the helper that renames the jar could not start. Check latest.log.");
+        }
         boolean live = hooks.apply(id, enable);
         source.sendFeedback(prefix().append(Component.literal(id + " is now ")
                 .withStyle(enable ? ChatFormatting.GREEN : ChatFormatting.RED)).append(state(enable)));
@@ -87,6 +101,40 @@ public final class ModCommand {
                     : "Saved. Close and reopen the game to apply.";
             source.sendFeedback(prefix().append(Component.literal(note).withStyle(ChatFormatting.GOLD)));
         }
+        return 1;
+    }
+
+    private static int toggleData(FabricClientCommandSource source, ModRepository repository,
+                                  PendingChanges pending, String id, boolean enable) {
+        try {
+            repository.store().set(id, enable);
+        } catch (IOException e) {
+            ModManagerClient.LOGGER.error("Cannot save state", e);
+            return fail(source, "Could not save the config, nothing changed.");
+        }
+        pending.refresh();
+        source.sendFeedback(prefix().append(Component.literal(id + " is now ")
+                .withStyle(enable ? ChatFormatting.GREEN : ChatFormatting.RED)).append(state(enable)));
+        if (!LiveDataMods.reload()) {
+            source.sendFeedback(prefix().append(Component.literal("Saved for singleplayer. Servers are not affected.")
+                    .withStyle(ChatFormatting.GOLD)));
+        }
+        return 1;
+    }
+
+    private static int toggleLive(FabricClientCommandSource source, ModRepository repository,
+                                  PendingChanges pending, String id, boolean enable) {
+        if (!FallingTreeSwitch.set(enable)) {
+            return fail(source, "On a server, use /fallingtree toggle instead.");
+        }
+        try {
+            repository.store().set(id, true); // the jar must stay loaded
+            pending.refresh();
+        } catch (IOException e) {
+            ModManagerClient.LOGGER.error("Cannot save state", e);
+        }
+        source.sendFeedback(prefix().append(Component.literal(id + " is now ")
+                .withStyle(enable ? ChatFormatting.GREEN : ChatFormatting.RED)).append(state(enable)));
         return 1;
     }
 

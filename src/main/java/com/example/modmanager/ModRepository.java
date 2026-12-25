@@ -6,7 +6,6 @@ import com.google.gson.JsonParser;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
@@ -19,19 +18,26 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 
 /** Reads enabled (*.jar) and disabled (*.jar.disabled) mods from the mods folder. */
 public final class ModRepository {
     public static final String DISABLED_SUFFIX = ".disabled";
     /** Required libraries and this mod itself: hidden and never toggled. */
-    private static final Set<String> HIDDEN = Set.of(ModManagerClient.MOD_ID, "fabric-api", "fabric");
+    private static final Set<String> HIDDEN = Set.of(ModManagerClient.MOD_ID, "fabric-api", "fabric",
+            "fabricloader", "minecraft", "java", "mixinextras");
 
-    private final Path modsDir;
+    private record Cached(long size, long modified, ModJar jar) {
+    }
+
+    private final Set<Path> modDirs;
     private final ModStateStore store;
+    private final Map<Path, Cached> cache = new HashMap<>();
+    private volatile List<String> ids = List.of();
 
-    public ModRepository(Path modsDir, ModStateStore store) {
-        this.modsDir = modsDir;
+    public ModRepository(Set<Path> modDirs, ModStateStore store) {
+        this.modDirs = modDirs;
         this.store = store;
     }
 
@@ -39,29 +45,57 @@ public final class ModRepository {
         return store;
     }
 
-    public Map<String, ModJar> scan() {
+    /** Only new or changed jars are opened; everything else comes from the cache. */
+    public synchronized Map<String, ModJar> scan() {
         Map<String, ModJar> mods = new TreeMap<>();
-        if (!Files.isDirectory(modsDir)) return mods;
-        try (DirectoryStream<Path> files = Files.newDirectoryStream(modsDir)) {
-            for (Path path : files) {
-                String fileName = path.getFileName().toString();
-                boolean active = fileName.endsWith(".jar");
-                if (!active && !fileName.endsWith(".jar" + DISABLED_SUFFIX)) continue;
-                try (InputStream in = Files.newInputStream(path)) {
-                    Meta meta = read(in);
-                    if (meta.id == null) continue; // not a Fabric mod
-                    ModJar jar = new ModJar(meta.id, meta.name, meta.version, path, active,
-                            meta.provides, meta.depends);
+        for (Path dir : modDirs) {
+            if (!Files.isDirectory(dir)) continue;
+            try (DirectoryStream<Path> files = Files.newDirectoryStream(dir)) {
+                for (Path path : files) {
+                    String fileName = path.getFileName().toString();
+                    boolean active = fileName.endsWith(".jar");
+                    if (!active && !fileName.endsWith(".jar" + DISABLED_SUFFIX)) continue;
+                    ModJar jar = load(path, active);
                     // If an active and a disabled copy both exist, the active one wins.
-                    mods.merge(meta.id, jar, (a, b) -> a.activeOnDisk() ? a : b);
-                } catch (IOException | RuntimeException e) {
-                    ModManagerClient.LOGGER.warn("Cannot read mod jar {}", fileName, e);
+                    if (jar != null) mods.merge(jar.id(), jar, (a, b) -> a.activeOnDisk() ? a : b);
+                }
+            } catch (IOException e) {
+                ModManagerClient.LOGGER.error("Cannot list {}", dir, e);
+            }
+        }
+        ids = mods.keySet().stream().filter(ModRepository::isVisible).toList();
+        return mods;
+    }
+
+    /** For Tab completion: the last scanned ids, without touching the disk while typing. */
+    public List<String> ids() {
+        return ids;
+    }
+
+    private ModJar load(Path path, boolean active) {
+        try {
+            long size = Files.size(path);
+            long modified = Files.getLastModifiedTime(path).toMillis();
+            Cached cached = cache.get(path);
+            if (cached != null && cached.size == size && cached.modified == modified) return cached.jar;
+            ModJar jar = null;
+            try (ZipFile zip = new ZipFile(path.toFile())) {
+                ZipEntry entry = zip.getEntry("fabric.mod.json");
+                if (entry != null) { // otherwise not a Fabric mod
+                    Meta meta = parse(zip.getInputStream(entry).readAllBytes(), name -> {
+                        ZipEntry nested = zip.getEntry(name);
+                        return nested == null ? null : zip.getInputStream(nested).readAllBytes();
+                    });
+                    jar = new ModJar(meta.id, meta.name, meta.version, path, active, meta.provides, meta.depends,
+                            meta.noCode && zip.stream().anyMatch(e -> e.getName().startsWith("data/")));
                 }
             }
-        } catch (IOException e) {
-            ModManagerClient.LOGGER.error("Cannot list {}", modsDir, e);
+            cache.put(path, new Cached(size, modified, jar));
+            return jar;
+        } catch (IOException | RuntimeException e) {
+            ModManagerClient.LOGGER.warn("Cannot read mod jar {}", path, e);
+            return null;
         }
-        return mods;
     }
 
     public static boolean isVisible(String id) {
@@ -70,6 +104,11 @@ public final class ModRepository {
 
     public boolean isEnabled(ModJar jar) {
         return !isVisible(jar.id()) || store.get(jar.id()).orElse(jar.activeOnDisk());
+    }
+
+    /** Data-only mods stay loaded even when off; their data pack is switched off instead. */
+    public boolean wantsJar(ModJar jar) {
+        return jar.dataOnly() || isEnabled(jar);
     }
 
     /** Enabled mods that would lose a required dependency if target were disabled. */
@@ -102,42 +141,58 @@ public final class ModRepository {
         String id;
         String name;
         String version;
+        boolean noCode;
         final Set<String> provides = new HashSet<>();
         final Set<String> depends = new HashSet<>();
     }
 
-    /** Reads fabric.mod.json from a jar stream, including nested jars. */
-    private static Meta read(InputStream in) throws IOException {
-        Map<String, byte[]> nested = new HashMap<>();
-        JsonObject json = null;
-        ZipInputStream zip = new ZipInputStream(in);
-        for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
-            if (entry.getName().equals("fabric.mod.json")) {
-                json = JsonParser.parseReader(new InputStreamReader(
-                        new ByteArrayInputStream(zip.readAllBytes()), StandardCharsets.UTF_8)).getAsJsonObject();
-            } else if (entry.getName().endsWith(".jar")) {
-                nested.put(entry.getName(), zip.readAllBytes());
-            }
-        }
+    @FunctionalInterface
+    private interface EntryReader {
+        byte[] read(String name) throws IOException;
+    }
+
+    private static Meta parse(byte[] bytes, EntryReader reader) throws IOException {
+        JsonObject json = JsonParser.parseReader(new InputStreamReader(
+                new ByteArrayInputStream(bytes), StandardCharsets.UTF_8)).getAsJsonObject();
         Meta meta = new Meta();
-        if (json == null) return meta;
         meta.id = json.get("id").getAsString();
         meta.name = json.has("name") ? json.get("name").getAsString() : meta.id;
         meta.version = json.has("version") ? json.get("version").getAsString() : "?";
         meta.provides.add(meta.id);
+        meta.noCode = !hasContent(json, "entrypoints") && !hasContent(json, "mixins") && !hasContent(json, "jars")
+                && !json.has("accessWidener") && !json.has("classTweaker");
         if (json.has("provides")) {
             json.getAsJsonArray("provides").forEach(e -> meta.provides.add(e.getAsString()));
         }
         if (json.has("depends")) meta.depends.addAll(json.getAsJsonObject("depends").keySet());
         if (json.has("jars")) {
             for (JsonElement element : json.getAsJsonArray("jars")) {
-                byte[] bytes = nested.get(element.getAsJsonObject().get("file").getAsString());
-                if (bytes == null) continue;
-                Meta child = read(new ByteArrayInputStream(bytes));
+                byte[] nested = reader.read(element.getAsJsonObject().get("file").getAsString());
+                if (nested == null) continue;
+                Meta child = readNested(nested);
+                if (child == null) continue;
                 meta.provides.addAll(child.provides);
                 meta.depends.addAll(child.depends);
             }
         }
         return meta;
+    }
+
+    private static boolean hasContent(JsonObject json, String key) {
+        JsonElement value = json.get(key);
+        if (value == null) return false;
+        return value.isJsonArray() ? !value.getAsJsonArray().isEmpty() : !value.getAsJsonObject().isEmpty();
+    }
+
+    /** A jar inside a jar can only be read sequentially, so load its entries we may need. */
+    private static Meta readNested(byte[] jar) throws IOException {
+        Map<String, byte[]> entries = new HashMap<>();
+        ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(jar));
+        for (ZipEntry entry; (entry = zip.getNextEntry()) != null; ) {
+            String name = entry.getName();
+            if (name.equals("fabric.mod.json") || name.endsWith(".jar")) entries.put(name, zip.readAllBytes());
+        }
+        byte[] json = entries.get("fabric.mod.json");
+        return json == null ? null : parse(json, entries::get);
     }
 }

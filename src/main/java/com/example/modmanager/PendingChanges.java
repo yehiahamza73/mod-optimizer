@@ -9,19 +9,23 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
-/** On shutdown, starts a small helper process that renames jars once the game has exited. */
-public final class PendingChanges implements Runnable {
+/** Keeps a small helper process waiting to rename jars once the game has exited. */
+public final class PendingChanges {
     private final ModRepository repository;
+
+    private Process helper;
 
     public PendingChanges(ModRepository repository) {
         this.repository = repository;
     }
 
-    @Override
-    public void run() {
+    /** Replaces the waiting helper with one that knows the latest changes. */
+    public synchronized boolean refresh() {
+        if (helper != null) helper.destroy();
+        helper = null;
         List<String> moves = new ArrayList<>();
         for (ModJar mod : repository.scan().values()) {
-            boolean wanted = repository.isEnabled(mod);
+            boolean wanted = repository.wantsJar(mod);
             if (wanted == mod.activeOnDisk()) continue;
             String from = mod.path().toAbsolutePath().toString();
             moves.add(from);
@@ -29,7 +33,7 @@ public final class PendingChanges implements Runnable {
                     ? from.substring(0, from.length() - ModRepository.DISABLED_SUFFIX.length())
                     : from + ModRepository.DISABLED_SUFFIX);
         }
-        if (moves.isEmpty()) return;
+        if (moves.isEmpty()) return true;
 
         String classPath = FabricLoader.getInstance().getModContainer(ModManagerClient.MOD_ID).orElseThrow()
                 .getOrigin().getPaths().stream()
@@ -43,9 +47,11 @@ public final class PendingChanges implements Runnable {
         command.addAll(moves);
         try {
             File log = FabricLoader.getInstance().getGameDir().resolve("modmanager-apply.log").toFile();
-            new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start();
+            helper = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start();
+            return true;
         } catch (IOException e) {
             ModManagerClient.LOGGER.error("Cannot start the helper process", e);
+            return false;
         }
     }
 }
