@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "modmanager",
+  "version": "${version}",
+  "name": "Mod Manager",
+  "description": "Client command /mod to list and toggle installed mods.",
+  "authors": ["You"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.example.modmanager.ModManagerClient"]
+  },
+  "mixins": ["modmanager.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.2",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
