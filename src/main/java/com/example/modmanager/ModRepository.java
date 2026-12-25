@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -35,6 +36,7 @@ public final class ModRepository {
     private final ModStateStore store;
     private final Map<Path, Cached> cache = new HashMap<>();
     private volatile List<String> ids = List.of();
+    private volatile Map<String, String> aliases = Map.of();
 
     public ModRepository(Set<Path> modDirs, ModStateStore store) {
         this.modDirs = modDirs;
@@ -63,8 +65,39 @@ public final class ModRepository {
                 ModManagerClient.LOGGER.error("Cannot list {}", dir, e);
             }
         }
-        ids = mods.keySet().stream().filter(ModRepository::isVisible).toList();
+        updateNames(mods);
         return mods;
+    }
+
+    /** A friendly name from the mod's title ("mr_timber_strike" is shown as "timber"), if unique. */
+    private void updateNames(Map<String, ModJar> mods) {
+        Map<String, Long> uses = new HashMap<>();
+        mods.values().forEach(m -> uses.merge(slug(m.name()), 1L, Long::sum));
+        Map<String, String> names = new HashMap<>();
+        for (ModJar mod : mods.values()) {
+            String slug = slug(mod.name());
+            boolean usable = !slug.isEmpty() && uses.get(slug) == 1
+                    && (slug.equals(mod.id()) || !mods.containsKey(slug));
+            names.put(mod.id(), usable ? slug : mod.id());
+        }
+        aliases = names;
+        ids = mods.keySet().stream().filter(ModRepository::isVisible).map(this::alias).sorted().toList();
+    }
+
+    private static String slug(String name) {
+        return name.toLowerCase(Locale.ROOT).replace("'", "")
+                .replaceAll("[^a-z0-9]+", "-").replaceAll("^-|-$", "");
+    }
+
+    public String alias(String id) {
+        return aliases.getOrDefault(id, id);
+    }
+
+    /** Accepts either the friendly name or the real mod id. */
+    public ModJar find(String input, Map<String, ModJar> mods) {
+        ModJar byId = mods.get(input);
+        if (byId != null) return byId;
+        return mods.values().stream().filter(m -> alias(m.id()).equalsIgnoreCase(input)).findFirst().orElse(null);
     }
 
     /** For Tab completion: the last scanned ids, without touching the disk while typing. */
